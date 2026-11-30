@@ -14,10 +14,11 @@ PyYAML>=6.0
 # Interactive Dashboard
 streamlit>=1.30.0
 
-# Optional / Phase III Integration Dependencies:
-# Uncomment when ready to test full deep learning inference:
-# ultralytics>=8.1.0        # YOLOv8 object detection inference
-# deep-sort-realtime>=1.3.2 # DeepSORT multi-object tracking
-# torch>=2.0.0              # PyTorch backend for YOLO/DeepSORT
-# torchvision>=0.15.0       # Vision transforms
-# pytest>=7.4.0             # Automated testing framework
+# Phase III Vision Integration
+ultralytics>=8.1.0
+deep-sort-realtime>=1.3.2
+torch>=2.0.0
+torchvision>=0.15.0
+
+# Test tooling
+pytest>=7.4.0

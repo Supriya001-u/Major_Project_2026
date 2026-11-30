@@ -56,6 +56,17 @@ class VehicleDetector:
         # 2. Check if ultralytics is installed
         try:
             from ultralytics import YOLO  # type: ignore
+        except PermissionError:
+            import os
+            import tempfile
+            os.environ["YOLO_CONFIG_DIR"] = str(Path(tempfile.gettempdir()) / "ultralytics_cfg")
+            try:
+                from ultralytics import YOLO  # type: ignore
+            except Exception as e:
+                self._is_loaded = False
+                self._load_status_message = f"Failed to import ultralytics: {e}"
+                logger.warning(self._load_status_message)
+                return False
         except ImportError:
             self._is_loaded = False
             self._load_status_message = (
@@ -78,12 +89,13 @@ class VehicleDetector:
             logger.error(self._load_status_message)
             return False
 
-    def detect_frame(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+    def detect_frame(self, frame: np.ndarray, imgsz: int = 640) -> List[Dict[str, Any]]:
         """
         Performs vehicle detection on a single RGB or BGR frame.
 
         Args:
             frame: Numpy array representing image frame (H x W x 3).
+            imgsz: Inference image size (e.g. 320, 416, 640).
 
         Returns:
             List of detected vehicle dictionaries containing:
@@ -106,7 +118,7 @@ class VehicleDetector:
                 conf=self.confidence_threshold,
                 iou=self.iou_threshold,
                 classes=list(self.target_classes.keys()),
-                imgsz=640,
+                imgsz=int(imgsz),
                 device="cpu",
                 verbose=False
             )

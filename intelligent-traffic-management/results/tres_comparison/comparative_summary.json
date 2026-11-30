@@ -1,0 +1,104 @@
+{
+  "simulation_note": "Controlled synthetic scenarios for reproducible comparison of Fixed, Density-Adaptive, and TReS controllers.",
+  "parameters": {
+    "min_green_s": 15,
+    "max_green_s": 90,
+    "default_green_s": 30,
+    "target_cycle_s": 120,
+    "tres_history_window": 10,
+    "tres_alpha": 0.4,
+    "tres_beta": 0.6,
+    "tres_reliability_threshold": 0.4,
+    "tres_change_threshold_s": 5
+  },
+  "scenarios": [
+    {
+      "scenario": "1_stable_traffic",
+      "steps": 15,
+      "changes_A": 0,
+      "changes_B": 0,
+      "changes_C": 0,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 0.0,
+      "std_green_A_tres": 0.0,
+      "stability_improvement_pct": 0.0
+    },
+    {
+      "scenario": "2_sudden_increase",
+      "steps": 15,
+      "changes_A": 0,
+      "changes_B": 2,
+      "changes_C": 4,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 11.79,
+      "std_green_A_tres": 9.64,
+      "stability_improvement_pct": -100.0
+    },
+    {
+      "scenario": "3_fluctuating_traffic",
+      "steps": 16,
+      "changes_A": 0,
+      "changes_B": 30,
+      "changes_C": 30,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 24.5,
+      "std_green_A_tres": 11.74,
+      "stability_improvement_pct": 0.0
+    },
+    {
+      "scenario": "4_temporary_detection_loss",
+      "steps": 15,
+      "changes_A": 0,
+      "changes_B": 8,
+      "changes_C": 8,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 21.2,
+      "std_green_A_tres": 4.95,
+      "stability_improvement_pct": 0.0
+    },
+    {
+      "scenario": "5_tracking_interruptions",
+      "steps": 15,
+      "changes_A": 0,
+      "changes_B": 0,
+      "changes_C": 0,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 0.0,
+      "std_green_A_tres": 0.0,
+      "stability_improvement_pct": 0.0
+    },
+    {
+      "scenario": "6_unequal_regional_demand",
+      "steps": 15,
+      "changes_A": 0,
+      "changes_B": 0,
+      "changes_C": 0,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 0.0,
+      "std_green_A_tres": 0.0,
+      "stability_improvement_pct": 0.0
+    },
+    {
+      "scenario": "7_empty_traffic",
+      "steps": 12,
+      "changes_A": 0,
+      "changes_B": 0,
+      "changes_C": 0,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 0.0,
+      "std_green_A_tres": 0.0,
+      "stability_improvement_pct": 0.0
+    },
+    {
+      "scenario": "8_heavy_traffic",
+      "steps": 15,
+      "changes_A": 0,
+      "changes_B": 0,
+      "changes_C": 0,
+      "std_green_A_fixed": 0.0,
+      "std_green_A_adaptive": 0.0,
+      "std_green_A_tres": 0.0,
+      "stability_improvement_pct": 0.0
+    }
+  ]
+}

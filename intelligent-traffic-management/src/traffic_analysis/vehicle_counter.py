@@ -28,10 +28,25 @@ class VehicleCounter:
             name: set() for name in self.rois
         }
 
-    def update(self, tracks: List[Dict]) -> Dict:
+    def update(
+        self,
+        tracks: List[Dict],
+        frame_size: Tuple[int, int] = None
+    ) -> Dict:
         results = {}
 
         for region_name, (x1, y1, x2, y2) in self.rois.items():
+            if frame_size is not None:
+                frame_width, frame_height = frame_size
+                scale_x = frame_width / 1920.0
+                scale_y = frame_height / 1080.0
+                rx1 = int(round(x1 * scale_x))
+                ry1 = int(round(y1 * scale_y))
+                rx2 = int(round(x2 * scale_x))
+                ry2 = int(round(y2 * scale_y))
+            else:
+                rx1, ry1, rx2, ry2 = x1, y1, x2, y2
+
             current_tracks = []
 
             for track in tracks:
@@ -40,7 +55,7 @@ class VehicleCounter:
                 center_x = (bx1 + bx2) / 2
                 center_y = (by1 + by2) / 2
 
-                if x1 <= center_x <= x2 and y1 <= center_y <= y2:
+                if rx1 <= center_x <= rx2 and ry1 <= center_y <= ry2:
                     current_tracks.append(track)
                     self.counted_ids[region_name].add(
                         track["track_id"]
@@ -57,7 +72,7 @@ class VehicleCounter:
             density = calculate_lane_density(
                 vehicle_count=current_count,
                 bbox_areas=bbox_areas,
-                lane_area=(x2 - x1) * (y2 - y1)
+                lane_area=(rx2 - rx1) * (ry2 - ry1)
             )
 
             results[region_name] = {
