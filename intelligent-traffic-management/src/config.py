@@ -45,13 +45,19 @@ class VisionConfig:
         7: "truck"
     })
     
-    # Emergency Classes
+    # Emergency Classes & Optional Custom Emergency Model
     emergency_classes: List[str] = field(default_factory=lambda: [
         "ambulance",
         "fire_truck",
+        "fire truck",
         "emergency"
     ])
     emergency_confidence_threshold: float = 0.65
+    emergency_weights_path: Path = WEIGHTS_DIR / "emergency_yolov8n.pt"
+    emergency_class_mapping: Dict[int, str] = field(default_factory=lambda: {
+        0: "ambulance",
+        1: "fire_truck",
+    })
 
     # DeepSORT Tracker Settings
     max_age: int = 30
@@ -88,7 +94,30 @@ class DensityConfig:
     default_lane_capacity: int = 25  # Max vehicle capacity per lane ROI
 
 
+@dataclass
+class SpeedConfig:
+    """Configuration for Optional Calibrated Speed Estimation"""
+    min_realistic_kmh: float = 1.0
+    max_realistic_kmh: float = 180.0
+    smoothing_alpha: float = 0.35      # Exponential moving average factor
+    min_frame_delta: int = 2           # Minimum frame separation for velocity estimate
+
+
+@dataclass
+class LineCrossingConfig:
+    """Default virtual counting lines calibrated to 1920x1080 reference resolution."""
+    reference_width: int = 1920
+    reference_height: int = 1080
+    max_stale_frames: int = 45
+    default_lines: Dict[str, Tuple[Tuple[int, int], Tuple[int, int]]] = field(default_factory=lambda: {
+        "Region A": ((50, 700), (950, 700)),
+        "Region B": ((1020, 700), (1880, 700)),
+    })
+
+
 # Default singleton config instances
 vision_config = VisionConfig()
 signal_config = SignalTimingConfig()
 density_config = DensityConfig()
+speed_config = SpeedConfig()
+line_crossing_config = LineCrossingConfig()

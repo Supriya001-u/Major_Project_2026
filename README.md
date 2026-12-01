@@ -122,14 +122,14 @@ Open **`http://localhost:8501`** in your browser. You can immediately:
 
 | Feature / Subsystem | Status | Observed Test Outcome |
 | :--- | :---: | :--- |
-| **Video Telemetry Decoder** | **Completed** | Successfully decoded 1280x720 @ 24 FPS (1,440 frames, 60s) from recorded video. |
-| **Spatial Density Model** | **Completed** | Composite model combining discrete counts with bounding-box area ratios bounded in $[0.0, 1.0]$. |
-| **Congestion Classifier** | **Completed** | Categorizes flow into `LOW`, `MEDIUM`, and `HIGH` states. |
-| **Adaptive Signal Advisor** | **Completed** | Proportional demand allocation strictly clamped between $G_{min} = 15$s and $G_{max} = 90$s. |
-| **Emergency Override Handler** | **Completed** | Allocates $45$s priority green clearance and clamps opposing lanes to safe $15$s minimum. |
-| **Interactive Web Dashboard** | **Completed** | Streamlit UI operational on port 8501 with live simulator and video preview. |
-| **Automated Unit Tests** | **Completed** | 7/7 unit tests passed in 0.001s using Python's built-in `unittest`. |
-| **YOLO & DeepSORT Modules** | **Partially Completed** | Modular wrappers implemented with graceful diagnostics. Ready for `.pt` weights in Phase III. |
+| **Full-Video Pipeline (`dashboard_pipeline.py`)** | **Completed** | Processes complete video (`Sample_1.mp4`, 28.2s / 1,689 frames) with YOLOv8n + DeepSORT. |
+| **Virtual Line Crossing (`line_crossing.py`)** | **Completed** | Configurable lines, directional (`inbound`/`outbound`) & class-wise counts, CSV/JSON export. |
+| **Speed Estimation (`speed_estimator.py`)** | **Completed (Calibration Req.)** | Optional 2-point pixel-to-meter calibration; reports unavailable when uncalibrated. |
+| **Emergency Override (`emergency.py`)** | **Completed (Fallback + Custom)** | Rule-based fallback active; supports optional custom emergency YOLO weights. |
+| **TReS Engine (`tres_engine.py`)** | **Completed** | Temporal persistence + reliability + explainable recommendations + 8-scenario comparison. |
+| **Accuracy Evaluation (`evaluator.py`)** | **Workflow Ready** | Computes Precision, Recall, F1, mAP@0.5, MOTA, IDSW when ground-truth JSON/CSV is supplied. |
+| **Interactive Web Dashboard (`app.py`)** | **Completed** | 7-tab Streamlit UI with full-video analysis, live camera/RTSP, TReS explanation, and exports. |
+| **Automated Test Suite (`test_smoke.py`)** | **Completed** | 40 unit tests + 3 full-video pipeline integration tests. |
 
 ---
 

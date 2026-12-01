@@ -5,20 +5,29 @@ B.Tech Major Project (AI & ML) | IILM University, Greater Noida | 2026-2027
 
 Processes the ENTIRE recorded video from first frame to last frame.
 No hardcoded duration limits.
+Integrates:
+  - YOLOv8 vehicle detection (plus optional custom emergency YOLO weights)
+  - DeepSORT multi-object tracking
+  - ROI vehicle counting & composite density
+  - Virtual line crossing (directional + class-wise)
+  - Optional calibrated speed estimation (km/h)
+  - Per-frame TReS temporal reliability engine
 """
 
 import time
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import cv2
 
 from src.tracking.tracker import VehicleTracker
 from src.traffic_analysis.vehicle_counter import VehicleCounter
+from src.traffic_analysis.line_crossing import VirtualLineCounter
+from src.traffic_analysis.speed_estimator import CalibrationConfig, SpeedEstimator
+from src.traffic_analysis.tres_engine import RegionObservation, TReSEngine
 from src.emergency_detection.emergency import EmergencyVehicleDetector
 
 
-# ── Output resolution for annotated video ─────────────────────────────────────
 OUTPUT_WIDTH = 960
 OUTPUT_HEIGHT = 540
 
@@ -31,35 +40,12 @@ def process_traffic_video(
     yolo_imgsz: int = 640,
     progress_callback: Optional[Callable[[int, int, float, float], None]] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
-) -> Dict:
+    counting_lines: Optional[Dict[str, Tuple[Tuple[int, int], Tuple[int, int]]]] = None,
+    speed_calibration: Optional[CalibrationConfig] = None,
+    emergency_detector: Optional[EmergencyVehicleDetector] = None,
+) -> Dict[str, Any]:
     """
     Process a recorded traffic video from first frame to last frame.
-
-    Parameters
-    ----------
-    video_path : str or Path
-        Path to the input traffic video.
-    detector : VehicleDetector
-        Initialised YOLO detector (must be ready).
-    output_path : str or Path, optional
-        Path for the annotated output video. Defaults to results/dashboard_traffic_analysis.mp4.
-    frame_skip : int
-        Process every Nth source frame (1 = every frame, 2 = every other frame, …).
-        Higher values increase speed at the cost of temporal resolution.
-    yolo_imgsz : int
-        YOLO inference image size (e.g. 320, 416, 640). Smaller = faster on CPU.
-    progress_callback : callable, optional
-        Called after each processed frame with (frames_done, total_frames, elapsed_s, proc_fps).
-    cancel_flag : callable, optional
-        Called each iteration; returns True to request early stop.
-
-    Returns
-    -------
-    dict with keys:
-        output_path, frames_processed, total_source_frames, detections,
-        regions (per-region stats), source_fps, proc_fps,
-        source_resolution, duration_seconds, emergency_lane, emergency_confidence,
-        cancelled (bool), processing_time_s
     """
     root = Path(__file__).resolve().parents[2]
 
@@ -69,11 +55,9 @@ def process_traffic_video(
         output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # ── Validate detector ──────────────────────────────────────────────────────
     if not detector.is_ready()[0]:
         raise RuntimeError(detector.is_ready()[1])
 
-    # ── Open video ─────────────────────────────────────────────────────────────
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video: {video_path}")
@@ -82,24 +66,24 @@ def process_traffic_video(
     if source_fps <= 0:
         source_fps = 25.0
 
-    original_width  = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    original_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     original_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_frames    = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration_s      = total_frames / source_fps if source_fps > 0 else 0.0
-
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration_s = total_frames / source_fps if source_fps > 0 else 0.0
     if total_frames <= 0:
-        # Cannot determine total — will process until cap is exhausted
         total_frames = None
 
-    # ── Initialise pipeline components ────────────────────────────────────────
-    tracker  = VehicleTracker()
-    counter  = VehicleCounter()
-    emerg    = EmergencyVehicleDetector()
-
+    tracker = VehicleTracker()
     if not tracker.is_ready()[0]:
+        cap.release()
         raise RuntimeError(tracker.is_ready()[1])
 
-    # ── Set up output video writer ────────────────────────────────────────────
+    counter = VehicleCounter()
+    line_counter = VirtualLineCounter(lines=counting_lines)
+    speed_estimator = SpeedEstimator(fps=source_fps, calibration=speed_calibration)
+    emerg = emergency_detector or EmergencyVehicleDetector()
+    tres_engine = TReSEngine(region_names=list(counter.rois.keys()))
+
     effective_fps = max(1.0, source_fps / max(1, frame_skip))
     writer = cv2.VideoWriter(
         str(output_path),
@@ -107,12 +91,11 @@ def process_traffic_video(
         effective_fps,
         (OUTPUT_WIDTH, OUTPUT_HEIGHT),
     )
-    if not writer.isOpened():
+    if not writer.is_opened() if hasattr(writer, "is_opened") else not writer.isOpened():
         cap.release()
         raise RuntimeError("Could not create annotated output video writer.")
 
-    # ── Per-region statistics accumulator ─────────────────────────────────────
-    stats: Dict[str, Dict] = {
+    stats: Dict[str, Dict[str, Any]] = {
         name: {
             "peak_vehicles": 0,
             "frames_with_vehicles": 0,
@@ -124,74 +107,94 @@ def process_traffic_video(
     }
     congestion_rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
 
-    # ── Processing loop ───────────────────────────────────────────────────────
-    source_frame_number = 0   # counts every source frame read
-    processed_frames    = 0   # counts frames actually sent to YOLO
-    total_detections    = 0
-    emergency_lane      = None
-    emergency_confidence= 0.0
-    cancelled           = False
-    start_time          = time.time()
+    source_frame_number = 0
+    processed_frames = 0
+    total_detections = 0
+    emergency_lane = None
+    emergency_confidence = 0.0
+    cancelled = False
+    start_time = time.time()
+
+    predictions_by_frame: Dict[str, list] = {}
+    tracks_by_frame: Dict[str, list] = {}
 
     try:
         while True:
-            # Check for user-requested cancellation
             if cancel_flag is not None and cancel_flag():
                 cancelled = True
                 break
 
             success, frame = cap.read()
             if not success:
-                break  # Natural end of video
+                break
 
             source_frame_number += 1
-
-            # Skip frames for speed (process every Nth frame)
             if (source_frame_number - 1) % max(1, frame_skip) != 0:
                 continue
 
-            # ── YOLO detection ───────────────────────────────────────────────
+            # 1. Vehicle detection
             try:
                 detections = detector.detect_frame(frame, imgsz=yolo_imgsz)
             except TypeError:
                 detections = detector.detect_frame(frame)
             total_detections += len(detections)
 
-            # ── DeepSORT tracking ────────────────────────────────────────────
+            # Optional custom emergency YOLO inference
+            custom_em_dets = emerg.detect_emergency_in_frame(frame, imgsz=yolo_imgsz)
+            all_em_candidates = detections + custom_em_dets
+
+            # 2. DeepSORT tracking
             tracks = tracker.update_tracks(detections, frame)
 
-            # ── ROI counting + density ───────────────────────────────────────
-            results = counter.update(tracks, frame_size=(frame.shape[1], frame.shape[0]))
-
-            # ── Emergency detection (rule-based) ─────────────────────────────
-            lane_assignment = {}
-            for idx, track in enumerate(tracks):
-                x1, y1, x2, y2 = track["bbox"]
-                cx = (x1 + x2) / 2
-                lane_assignment[idx] = "Region A" if cx < frame.shape[1] / 2 else "Region B"
-
-            em_dets = [
-                {
-                    "bbox": t["bbox"],
-                    "confidence": 1.0 if any(
-                        kw in t["class_name"].lower()
-                        for kw in ("emergency", "ambulance", "fire")
-                    ) else 0.0,
-                    "class_name": t["class_name"],
-                }
+            # Store compact predictions/tracks for optional ground-truth evaluation
+            fkey = str(source_frame_number - 1)
+            predictions_by_frame[fkey] = [
+                {"bbox": d["bbox"], "confidence": d["confidence"], "class_name": d["class_name"]}
+                for d in detections
+            ]
+            tracks_by_frame[fkey] = [
+                {"track_id": t["track_id"], "bbox": t["bbox"], "class_name": t["class_name"]}
                 for t in tracks
             ]
-            is_em, em_lane, em_conf = emerg.check_emergency(em_dets, lane_assignment)
+
+            # 3. ROI counting & density
+            frame_sz = (frame.shape[1], frame.shape[0])
+            results = counter.update(tracks, frame_size=frame_sz)
+
+            # 4. Virtual line crossing
+            line_counter.update(tracks, frame_size=frame_sz)
+
+            # 5. Optional calibrated speed estimation
+            track_speeds = speed_estimator.update(tracks, frame_index=source_frame_number)
+
+            # 6. Emergency vehicle check (custom model + rule-based fallback)
+            em_lane_map = {}
+            for idx, det in enumerate(all_em_candidates):
+                bx1, _by1, bx2, _by2 = det["bbox"]
+                cx = (bx1 + bx2) / 2.0
+                em_lane_map[idx] = "Region A" if cx < frame.shape[1] / 2.0 else "Region B"
+
+            is_em, em_lane, em_conf = emerg.check_emergency(all_em_candidates, em_lane_map)
             if is_em and em_lane:
                 emergency_lane = em_lane
-                emergency_confidence = em_conf
+                emergency_confidence = max(emergency_confidence, em_conf)
 
-            # ── Accumulate per-region statistics ─────────────────────────────
+            # 7. Feed real per-frame observations into TReS
+            tres_obs = {
+                name: RegionObservation(
+                    density=data["density"],
+                    vehicle_count=data["current_vehicles"],
+                    track_count=data["current_vehicles"],
+                )
+                for name, data in results.items()
+            }
+            tres_engine.push_observations(tres_obs)
+
+            # 8. Accumulate stats
             for name, data in results.items():
-                current  = data["current_vehicles"]
-                density  = data["density"]
-                cong     = data["congestion"]
-
+                current = data["current_vehicles"]
+                density = data["density"]
+                cong = data["congestion"]
                 stats[name]["peak_vehicles"] = max(stats[name]["peak_vehicles"], current)
                 if current > 0:
                     stats[name]["frames_with_vehicles"] += 1
@@ -200,14 +203,20 @@ def process_traffic_video(
                 if congestion_rank.get(cong, 0) > congestion_rank.get(stats[name]["peak_congestion"], 0):
                     stats[name]["peak_congestion"] = cong
 
-            # ── Draw annotations ──────────────────────────────────────────────
-            _annotate_frame(frame, tracks, results, counter.rois)
+            # 9. Annotate frame
+            _annotate_frame(
+                frame,
+                tracks,
+                results,
+                counter.rois,
+                counting_lines=line_counter.get_scaled_lines(frame_sz),
+                track_speeds=track_speeds,
+            )
 
             resized = cv2.resize(frame, (OUTPUT_WIDTH, OUTPUT_HEIGHT))
             writer.write(resized)
             processed_frames += 1
 
-            # ── Report progress ───────────────────────────────────────────────
             if progress_callback is not None:
                 elapsed = time.time() - start_time
                 proc_fps_now = processed_frames / elapsed if elapsed > 0 else 0.0
@@ -220,16 +229,15 @@ def process_traffic_video(
     if processed_frames == 0:
         raise RuntimeError("No frames could be processed from the video.")
 
-    # ── Finalise stats ────────────────────────────────────────────────────────
     for name in stats:
-        stats[name]["average_density"] = (
-            stats[name]["density_sum"] / processed_frames
-        )
+        stats[name]["average_density"] = stats[name]["density_sum"] / processed_frames
         stats[name]["unique_tracker_ids"] = len(counter.counted_ids[name])
         del stats[name]["density_sum"]
 
     total_elapsed = time.time() - start_time
     proc_fps = processed_frames / total_elapsed if total_elapsed > 0 else 0.0
+
+    tres_rec = tres_engine.recommend(emergency_region=emergency_lane)
 
     return {
         "output_path": str(output_path),
@@ -238,22 +246,38 @@ def process_traffic_video(
         "total_video_frames": total_frames,
         "detections": total_detections,
         "regions": stats,
+        "line_crossings": line_counter.get_summary(),
+        "line_crossing_events": line_counter.events,
+        "line_crossing_csv": line_counter.export_csv(),
+        "line_crossing_json": line_counter.export_json(),
+        "speed_summary": speed_estimator.get_summary(),
+        "tres_recommendation": tres_rec,
         "source_fps": source_fps,
         "proc_fps": round(proc_fps, 2),
         "source_resolution": (original_width, original_height),
         "duration_seconds": round(duration_s, 2),
         "emergency_lane": emergency_lane,
         "emergency_confidence": emergency_confidence,
+        "emergency_status": emerg.is_ready()[1],
+        "emergency_custom_model_loaded": emerg.has_custom_model(),
+        "predictions_by_frame": predictions_by_frame,
+        "tracks_by_frame": tracks_by_frame,
         "cancelled": cancelled,
         "processing_time_s": round(total_elapsed, 2),
     }
 
 
-def _annotate_frame(frame, tracks, region_results, rois) -> None:
-    """Draw bounding boxes, track IDs and region statistics onto a frame in-place."""
+def _annotate_frame(
+    frame,
+    tracks,
+    region_results,
+    rois,
+    counting_lines=None,
+    track_speeds=None,
+) -> None:
+    """Draw ROIs, counting lines, bounding boxes, track IDs, optional speeds, and region stats."""
     h, w = frame.shape[:2]
 
-    # Draw ROI boundaries
     for name, (x1, y1, x2, y2) in rois.items():
         sx1 = int(round(x1 * w / 1920.0))
         sy1 = int(round(y1 * h / 1080.0))
@@ -263,15 +287,26 @@ def _annotate_frame(frame, tracks, region_results, rois) -> None:
         cv2.putText(frame, name, (sx1 + 6, max(28, sy1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 200, 0), 2)
 
-    # Draw tracks
+    if counting_lines:
+        for name, (p1, p2) in counting_lines.items():
+            pt1 = (int(round(p1[0])), int(round(p1[1])))
+            pt2 = (int(round(p2[0])), int(round(p2[1])))
+            cv2.line(frame, pt1, pt2, (0, 215, 255), 3)
+            cv2.putText(frame, f"{name} Line", (pt1[0] + 4, max(20, pt1[1] - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 215, 255), 2)
+
     for track in tracks:
         x1, y1, x2, y2 = track["bbox"]
+        tid = track["track_id"]
         cv2.rectangle(frame, (x1, y1), (x2, y2), (220, 80, 0), 2)
-        label = f'{track["class_name"]} #{track["track_id"]}'
+        spd = track_speeds.get(tid) if track_speeds else None
+        if spd is not None:
+            label = f'{track["class_name"]} #{tid} {spd:.0f}km/h'
+        else:
+            label = f'{track["class_name"]} #{tid}'
         cv2.putText(frame, label, (x1, max(16, y1 - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 80, 0), 1)
 
-    # Draw region stats panel
     panel_y = 32
     for name, data in region_results.items():
         txt = (

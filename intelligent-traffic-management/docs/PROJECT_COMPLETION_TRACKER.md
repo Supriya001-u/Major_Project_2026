@@ -57,6 +57,10 @@
 | Frame-size scaling | ✅ | Tested in `test_roi_updates_scale_for_resized_frames` |
 | Unique vehicle counting | ✅ | Via tracked IDs |
 | Duplicate-count prevention | ✅ | Set-based ID tracking |
+| Virtual line crossing | ✅ | `line_crossing.py`: directional + class-wise counts, CSV/JSON export |
+| Calibrated speed estimation | ✅ | `speed_estimator.py`: optional 2-point calibration; unavailable when uncalibrated |
+| Custom emergency YOLO support | ✅ | `emergency.py`: optional custom weights + rule-based fallback |
+| Accuracy evaluation workflow | ✅ | `evaluator.py`: Precision, Recall, F1, mAP@0.5, MOTA, IDSW (awaits ground-truth file) |
 
 ## Density & Congestion
 

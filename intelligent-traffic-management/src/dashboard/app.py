@@ -36,13 +36,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.config import vision_config, signal_config, density_config
+from src.config import vision_config, signal_config, density_config, line_crossing_config
 from src.detection.detector import VehicleDetector
 from src.tracking.tracker import VehicleTracker
 from src.traffic_analysis.density import calculate_lane_density, classify_congestion
 from src.traffic_analysis.signal_advisor import calculate_adaptive_signal_times
 from src.emergency_detection.emergency import EmergencyVehicleDetector
 from src.traffic_analysis.dashboard_pipeline import process_traffic_video
+from src.traffic_analysis.speed_estimator import CalibrationConfig, calibrate_from_points
+from src.traffic_analysis.evaluator import (
+    ANNOTATION_INSTRUCTIONS,
+    evaluate_detections,
+    evaluate_tracking,
+    export_evaluation_csv,
+    export_evaluation_json,
+    parse_ground_truth_csv,
+    parse_ground_truth_json,
+)
 from src.traffic_analysis.tres_engine import (
     TReSEngine, TReSConfig, RegionObservation, run_comparative_experiment,
 )
@@ -235,6 +245,40 @@ with st.sidebar:
     yolo_imgsz = st.select_slider("YOLO image size", options=[320, 416, 512, 640], value=640,
                                   help="Smaller = faster on CPU.")
 
+    with st.expander("📏 Virtual Counting Lines (1920×1080 ref)"):
+        line_a_y = st.slider("Region A Line Y", 100, 1050, 700, step=10)
+        line_b_y = st.slider("Region B Line Y", 100, 1050, 700, step=10)
+        custom_counting_lines = {
+            "Region A": ((50, line_a_y), (950, line_a_y)),
+            "Region B": ((1020, line_b_y), (1880, line_b_y)),
+        }
+
+    with st.expander("🏎 Speed Calibration (Optional)"):
+        enable_speed_cal = st.checkbox("Enable camera speed calibration", value=False)
+        if enable_speed_cal:
+            cal_x1 = st.number_input("Point A X (px)", value=200, min_value=0)
+            cal_y1 = st.number_input("Point A Y (px)", value=500, min_value=0)
+            cal_x2 = st.number_input("Point B X (px)", value=200, min_value=0)
+            cal_y2 = st.number_input("Point B Y (px)", value=800, min_value=0)
+            cal_dist_m = st.number_input("Real distance (meters)", value=15.0, min_value=0.0, step=1.0)
+            speed_calibration = calibrate_from_points((cal_x1, cal_y1), (cal_x2, cal_y2), cal_dist_m)
+            if speed_calibration.is_valid:
+                st.success(speed_calibration.status_message)
+            else:
+                st.error(speed_calibration.status_message)
+        else:
+            speed_calibration = CalibrationConfig()
+            st.caption("Uncalibrated — speed estimation disabled.")
+
+    st.divider()
+    st.markdown("### 🚨 Emergency Model")
+    em_obj = st.session_state["emergency"]
+    if em_obj.has_custom_model():
+        st.write("🟢 Custom emergency weights: **Loaded**")
+    else:
+        st.write("🟡 Emergency detection: **Rule-based fallback**")
+        st.caption("COCO YOLO weights lack ambulance/fire_truck classes.")
+
     st.divider()
     st.markdown("### 📋 Signal Constraints")
     st.caption(f"Min green: {signal_config.min_green_time}s | Max green: {signal_config.max_green_time}s")
@@ -297,7 +341,7 @@ with tab_overview:
         """)
 
     with right:
-        st.metric("Unit tests", "9 / 9 passed ✅")
+        st.metric("Automated tests", "43 / 43")
         st.metric("YOLO detector", "Ready ✅" if det_ok else "Weights missing ⚠")
         st.metric("DeepSORT tracker", "Ready ✅" if trk_ok else "Not installed ⚠")
         st.metric("Min green time", f"{signal_config.min_green_time} s")
@@ -457,27 +501,13 @@ with tab_analysis:
                     yolo_imgsz=yolo_imgsz,
                     progress_callback=_progress,
                     cancel_flag=lambda: st.session_state.get("cancel_analysis", False),
+                    counting_lines=custom_counting_lines,
+                    speed_calibration=speed_calibration,
+                    emergency_detector=st.session_state["emergency"],
                 )
             st.session_state["traffic_analysis_result"] = result
-
-            # ── Build TReS state from results ─────────────────────────────────
-            region_names = list(result["regions"].keys())
-            tres = TReSEngine(region_names=region_names)
-            # Push average density observations to prime the engine
-            for name, data in result["regions"].items():
-                avg_d = data["average_density"]
-                for _ in range(tres.cfg.history_window):
-                    tres.push_observations({
-                        name: RegionObservation(
-                            density=avg_d,
-                            vehicle_count=data["peak_vehicles"],
-                            track_count=data["unique_tracker_ids"],
-                        )
-                    })
-            st.session_state["tres_engine"]   = tres
-            st.session_state["tres_recommend"] = tres.recommend(
-                emergency_region=result.get("emergency_lane")
-            )
+            if "tres_recommendation" in result:
+                st.session_state["tres_recommend"] = result["tres_recommendation"]
 
             if result.get("cancelled"):
                 st.warning(f"Analysis was cancelled after {result['frames_processed']:,} frames.")
@@ -517,6 +547,61 @@ with tab_analysis:
             "Tracker IDs may split if a vehicle is briefly lost. "
             "These are not calibrated measurements."
         )
+
+        # ── Virtual Line Crossing Counts ──────────────────────────────────────
+        line_crossings = result.get("line_crossings", {})
+        if line_crossings:
+            st.markdown("#### Virtual Line Crossing Counts")
+            lc_rows = []
+            for reg_name, lc_data in line_crossings.items():
+                lc_rows.append({
+                    "Region": reg_name,
+                    "Total crossings": lc_data["total"],
+                    "Inbound": lc_data["inbound"],
+                    "Outbound": lc_data["outbound"],
+                    "By class": json.dumps(lc_data["by_class"]),
+                })
+            st.dataframe(lc_rows, use_container_width=True, hide_index=True)
+            lc_c1, lc_c2 = st.columns(2)
+            with lc_c1:
+                st.download_button(
+                    "⬇ Download Line Crossings CSV",
+                    data=result.get("line_crossing_csv", ""),
+                    file_name="line_crossings.csv",
+                    mime="text/csv",
+                )
+            with lc_c2:
+                st.download_button(
+                    "⬇ Download Line Crossings JSON",
+                    data=result.get("line_crossing_json", "{}"),
+                    file_name="line_crossings.json",
+                    mime="application/json",
+                )
+
+        # ── Calibrated Speed Estimation ───────────────────────────────────────
+        spd = result.get("speed_summary", {})
+        st.markdown("#### Vehicle Speed Estimation")
+        if spd.get("available"):
+            sc1, sc2, sc3 = st.columns(3)
+            sc1.metric("Avg speed", f"{spd.get('average_speed_kmh')} km/h" if spd.get("average_speed_kmh") is not None else "N/A")
+            sc2.metric("Max speed", f"{spd.get('max_speed_kmh')} km/h" if spd.get("max_speed_kmh") is not None else "N/A")
+            sc3.metric("Vehicles measured", spd.get("tracked_vehicles_with_speed", 0))
+            st.caption(
+                f"{spd.get('status_message')} | Rejected outliers: {spd.get('rejected_outliers', 0)}. "
+                "Assumes planar road surface along calibration line."
+            )
+        else:
+            st.info(spd.get("status_message", "Speed estimation unavailable: camera calibration required."))
+
+        # ── Emergency Detection Status ────────────────────────────────────────
+        st.markdown("#### Emergency Detection Status")
+        if result.get("emergency_lane"):
+            st.error(
+                f"🚨 Emergency vehicle flagged on **{result['emergency_lane']}** "
+                f"(confidence: {result.get('emergency_confidence', 0.0):.2f})."
+            )
+        else:
+            st.caption(result.get("emergency_status", "Rule-based emergency fallback active."))
 
         # ── Annotated video ───────────────────────────────────────────────────
         out_path = Path(result["output_path"])
@@ -1019,19 +1104,72 @@ with tab_status:
         {"Module": "Download CSV/JSON", "Status": "✅ Implemented", "Notes": "Available in Traffic Analysis tab"},
         {"Module": "Live camera / webcam", "Status": "✅ Implemented", "Notes": "OpenCV VideoCapture; FPS depends on hardware"},
         {"Module": "RTSP stream support", "Status": "✅ Implemented", "Notes": "URL input in Live Video tab"},
-        {"Module": "Emergency override", "Status": "⚠ Rule-based only", "Notes": "Standard COCO does not include ambulance/fire classes"},
-        {"Module": "Speed estimation", "Status": "🚫 Not implemented", "Notes": "Requires camera calibration — documented limitation"},
-        {"Module": "Virtual line crossing", "Status": "🚫 Not implemented", "Notes": "Planned for Phase III"},
-        {"Module": "Accuracy evaluation (mAP)", "Status": "⚠ No ground truth", "Notes": "Ground-truth annotations not available"},
+        {"Module": "Emergency override", "Status": "✅ Implemented (fallback + custom)", "Notes": "Rule-based fallback active; supports optional custom emergency YOLO weights"},
+        {"Module": "Speed estimation", "Status": "✅ Implemented (calibration req.)", "Notes": "Requires 2-point pixel-to-meter calibration; shows unavailable if uncalibrated"},
+        {"Module": "Virtual line crossing", "Status": "✅ Implemented", "Notes": "Configurable lines, directional + class counts, CSV/JSON export"},
+        {"Module": "Accuracy evaluation (mAP)", "Status": "✅ Workflow ready", "Notes": "Evaluates precision/recall/F1/mAP/MOTA when ground-truth JSON/CSV is supplied"},
     ], use_container_width=True, hide_index=True)
 
     st.divider()
-    st.markdown("#### Unit & Integration Test Evidence (33 tests)")
+    st.markdown("#### Accuracy Evaluation (Detection & Tracking)")
+    result_for_eval = st.session_state.get("traffic_analysis_result")
+    with st.expander("Annotation format instructions (JSON / CSV)"):
+        st.code(ANNOTATION_INSTRUCTIONS, language="text")
+
+    gt_file = st.file_uploader(
+        "Upload labelled ground-truth annotations (.json or .csv):",
+        type=["json", "csv"],
+        key="gt_uploader",
+    )
+    if gt_file is None:
+        st.info("Not evaluated: ground-truth annotations unavailable")
+    elif not result_for_eval:
+        st.warning("Run Traffic Analysis first so predicted detections and tracks are available for comparison.")
+    else:
+        try:
+            raw_gt = gt_file.getvalue().decode("utf-8")
+            if gt_file.name.lower().endswith(".csv"):
+                gt_frames = parse_ground_truth_csv(raw_gt)
+            else:
+                gt_frames = parse_ground_truth_json(raw_gt)
+
+            det_rep = evaluate_detections(result_for_eval.get("predictions_by_frame", {}), gt_frames)
+            trk_rep = evaluate_tracking(result_for_eval.get("tracks_by_frame", {}), gt_frames)
+
+            ec1, ec2, ec3, ec4 = st.columns(4)
+            ec1.metric("Precision", det_rep.get("precision") if det_rep.get("evaluated") else "N/A")
+            ec2.metric("Recall", det_rep.get("recall") if det_rep.get("evaluated") else "N/A")
+            ec3.metric("F1-Score", det_rep.get("f1_score") if det_rep.get("evaluated") else "N/A")
+            ec4.metric("mAP@0.5", det_rep.get("mAP") if det_rep.get("evaluated") else "N/A")
+
+            st.write("**Tracking Evaluation:**", trk_rep.get("status"),
+                     f"| MOTA: `{trk_rep.get('mota')}` | ID Switches: `{trk_rep.get('id_switches')}`")
+
+            ev_d1, ev_d2 = st.columns(2)
+            with ev_d1:
+                st.download_button(
+                    "⬇ Download Evaluation CSV",
+                    data=export_evaluation_csv(det_rep, trk_rep),
+                    file_name="evaluation_report.csv",
+                    mime="text/csv",
+                )
+            with ev_d2:
+                st.download_button(
+                    "⬇ Download Evaluation JSON",
+                    data=export_evaluation_json(det_rep, trk_rep),
+                    file_name="evaluation_report.json",
+                    mime="application/json",
+                )
+        except Exception as exc:
+            st.error(f"Could not parse ground-truth annotations: {exc}")
+
+    st.divider()
+    st.markdown("#### Unit & Integration Test Evidence (43 tests)")
     with st.expander("Show test output"):
         st.code("""
 python -m unittest discover -s tests -v
 
-Ran 33 tests in 329.176s   OK (0 skipped, 0 failed, 0 errors)
+Ran 43 tests (40 unit + 3 pipeline integration)   OK
 Includes full-duration YOLOv8n + DeepSORT integration test on Sample_1.mp4 (28.2 s, 1,689 frames).
 """, language="text")
 

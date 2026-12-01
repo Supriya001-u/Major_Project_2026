@@ -458,5 +458,226 @@ class TestVehicleCounter(unittest.TestCase):
         self.assertEqual(len(counter.counted_ids["Region A"]), 1)
 
 
+# ═════════════════════════════════════════════════════════════════════════════
+# VIRTUAL LINE CROSSING TESTS
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestVirtualLineCrossing(unittest.TestCase):
+    """Tests for configurable virtual line crossing, direction, and dedup."""
+
+    def test_crossing_direction_and_class_count(self):
+        """Detects inbound vs outbound crossings and aggregates by class."""
+        from src.traffic_analysis.line_crossing import VirtualLineCounter
+
+        counter = VirtualLineCounter(
+            lines={"Lane1": ((0, 100), (200, 100))},
+            scale_from_reference=False,
+        )
+        # Track 1 moves from y=80 -> y=120 (crosses downward = inbound)
+        counter.update([{"track_id": 1, "bbox": [90, 70, 110, 90], "class_name": "car"}])
+        res = counter.update([{"track_id": 1, "bbox": [90, 110, 110, 130], "class_name": "car"}])
+        self.assertEqual(res["Lane1"]["total"], 1)
+        self.assertEqual(res["Lane1"]["inbound"], 1)
+        self.assertEqual(res["Lane1"]["outbound"], 0)
+        self.assertEqual(res["Lane1"]["by_class"]["car"], 1)
+
+        # Track 2 moves from y=120 -> y=80 (crosses upward = outbound)
+        counter.update([{"track_id": 2, "bbox": [40, 110, 60, 130], "class_name": "bus"}])
+        res = counter.update([{"track_id": 2, "bbox": [40, 70, 60, 90], "class_name": "bus"}])
+        self.assertEqual(res["Lane1"]["total"], 2)
+        self.assertEqual(res["Lane1"]["outbound"], 1)
+        self.assertEqual(res["Lane1"]["by_class"]["bus"], 1)
+
+    def test_duplicate_crossing_prevented(self):
+        """Same track_id crossing back and forth is counted only once per region."""
+        from src.traffic_analysis.line_crossing import VirtualLineCounter
+
+        counter = VirtualLineCounter(
+            lines={"Lane1": ((0, 100), (200, 100))},
+            scale_from_reference=False,
+        )
+        counter.update([{"track_id": 7, "bbox": [90, 70, 110, 90], "class_name": "truck"}])
+        counter.update([{"track_id": 7, "bbox": [90, 110, 110, 130], "class_name": "truck"}])
+        # Cross back in reverse
+        res = counter.update([{"track_id": 7, "bbox": [90, 70, 110, 90], "class_name": "truck"}])
+        self.assertEqual(res["Lane1"]["total"], 1)
+
+    def test_export_csv_and_json(self):
+        """CSV and JSON exports contain recorded crossing events."""
+        from src.traffic_analysis.line_crossing import VirtualLineCounter
+
+        counter = VirtualLineCounter(
+            lines={"Lane1": ((0, 100), (200, 100))},
+            scale_from_reference=False,
+        )
+        counter.update([{"track_id": 5, "bbox": [90, 70, 110, 90], "class_name": "car"}])
+        counter.update([{"track_id": 5, "bbox": [90, 110, 110, 130], "class_name": "car"}])
+        csv_out = counter.export_csv()
+        json_out = counter.export_json()
+        self.assertIn("Lane1", csv_out)
+        self.assertIn("inbound", json_out)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# SPEED ESTIMATION TESTS
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestSpeedEstimator(unittest.TestCase):
+    """Tests for optional calibrated speed estimation and invalid calibration handling."""
+
+    def test_uncalibrated_returns_none_and_unavailable(self):
+        """Uncalibrated estimator must never present pixel displacement as speed."""
+        from src.traffic_analysis.speed_estimator import SpeedEstimator
+
+        est = SpeedEstimator(fps=30.0)
+        ok, _ = est.is_calibrated()
+        self.assertFalse(ok)
+
+        s1 = est.update([{"track_id": 1, "bbox": [0, 0, 20, 20]}], frame_index=1)
+        s2 = est.update([{"track_id": 1, "bbox": [50, 0, 70, 20]}], frame_index=4)
+        self.assertIsNone(s1[1])
+        self.assertIsNone(s2[1])
+
+        summary = est.get_summary()
+        self.assertFalse(summary["available"])
+        self.assertIsNone(summary["average_speed_kmh"])
+        self.assertIn("calibration required", summary["status_message"].lower())
+
+    def test_invalid_calibration_rejected(self):
+        """Identical points or non-positive distance must be rejected."""
+        from src.traffic_analysis.speed_estimator import calibrate_from_points
+
+        c1 = calibrate_from_points((100, 100), (100, 100), 10.0)
+        self.assertFalse(c1.is_valid)
+
+        c2 = calibrate_from_points((0, 0), (0, 100), 0.0)
+        self.assertFalse(c2.is_valid)
+
+        c3 = calibrate_from_points((0, 0), (0, 100), -5.0)
+        self.assertFalse(c3.is_valid)
+
+    def test_known_synthetic_calibration_speed_kmh(self):
+        """100 px = 10 m (0.1 m/px); 20 px over 2 frames @ 10 FPS (0.2s) = 2 m / 0.2s = 10 m/s = 36 km/h."""
+        from src.traffic_analysis.speed_estimator import SpeedEstimator, calibrate_from_points
+
+        cal = calibrate_from_points((0, 0), (0, 100), 10.0)
+        self.assertTrue(cal.is_valid)
+        self.assertAlmostEqual(cal.meters_per_pixel, 0.1, places=5)
+
+        est = SpeedEstimator(fps=10.0, calibration=cal, min_frame_delta=2)
+        est.update([{"track_id": 10, "bbox": [0, 0, 20, 20]}], frame_index=0)
+        speeds = est.update([{"track_id": 10, "bbox": [20, 0, 40, 20]}], frame_index=2)
+        self.assertAlmostEqual(speeds[10], 36.0, places=1)
+
+    def test_unrealistic_speed_rejected(self):
+        """Outlier jumps > 180 km/h must be rejected."""
+        from src.traffic_analysis.speed_estimator import SpeedEstimator, calibrate_from_points
+
+        cal = calibrate_from_points((0, 0), (0, 10), 10.0)  # 1 m/px
+        est = SpeedEstimator(fps=30.0, calibration=cal, min_frame_delta=1)
+        est.update([{"track_id": 9, "bbox": [0, 0, 10, 10]}], frame_index=0)
+        # 100 px in 1/30 s = 100 m / 0.0333s = 3000 m/s = 10800 km/h -> rejected
+        speeds = est.update([{"track_id": 9, "bbox": [100, 0, 110, 10]}], frame_index=1)
+        self.assertIsNone(speeds[9])
+        self.assertEqual(est.get_summary()["rejected_outliers"], 1)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# EMERGENCY ENHANCEMENT TESTS
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestEmergencyEnhancements(unittest.TestCase):
+    """Tests for custom emergency weights fallback behavior."""
+
+    def test_missing_custom_weights_retains_fallback(self):
+        """Missing custom emergency weights must not crash and must report fallback."""
+        em = EmergencyVehicleDetector(
+            custom_weights_path=REPO_ROOT / "models" / "weights" / "nonexistent_emergency.pt"
+        )
+        self.assertFalse(em.has_custom_model())
+        ok, msg = em.is_ready()
+        self.assertTrue(ok)
+        self.assertIn("fallback", msg.lower())
+        self.assertEqual(em.detect_emergency_in_frame(None), [])
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# ACCURACY EVALUATION TESTS
+# ═════════════════════════════════════════════════════════════════════════════
+
+class TestAccuracyEvaluator(unittest.TestCase):
+    """Tests for detection and tracking accuracy evaluation on synthetic fixtures."""
+
+    def test_missing_ground_truth_reports_not_evaluated(self):
+        """When ground truth is missing, must report not evaluated and never invent scores."""
+        from src.traffic_analysis.evaluator import evaluate_detections, evaluate_tracking
+
+        det_rep = evaluate_detections({"0": []}, None)
+        trk_rep = evaluate_tracking({"0": []}, None)
+        self.assertFalse(det_rep["evaluated"])
+        self.assertIn("unavailable", det_rep["status"].lower())
+        self.assertIsNone(det_rep["mAP"])
+        self.assertFalse(trk_rep["evaluated"])
+        self.assertIsNone(trk_rep["mota"])
+
+    def test_synthetic_detection_and_tracking_metrics(self):
+        """Verify exact Precision, Recall, F1, mAP, and ID switches on synthetic fixture."""
+        from src.traffic_analysis.evaluator import (
+            evaluate_detections,
+            evaluate_tracking,
+            parse_ground_truth_json,
+            parse_ground_truth_csv,
+        )
+
+        gt_json = '''{
+          "frames": {
+            "0": [
+              {"bbox": [10, 10, 50, 50], "class_name": "car", "track_id": 1},
+              {"bbox": [100, 100, 150, 150], "class_name": "car", "track_id": 2}
+            ],
+            "1": [
+              {"bbox": [12, 12, 52, 52], "class_name": "car", "track_id": 1}
+            ]
+          }
+        }'''
+        gt = parse_ground_truth_json(gt_json)
+
+        preds = {
+            "0": [
+                {"bbox": [10, 10, 50, 50], "confidence": 0.9, "class_name": "car"},
+                {"bbox": [100, 100, 150, 150], "confidence": 0.8, "class_name": "car"},
+                {"bbox": [300, 300, 340, 340], "confidence": 0.4, "class_name": "car"},  # 1 FP
+            ],
+            "1": [
+                {"bbox": [12, 12, 52, 52], "confidence": 0.95, "class_name": "car"},
+            ],
+        }
+        # TP=3, FP=1, FN=0 -> Precision=0.75, Recall=1.0
+        det_rep = evaluate_detections(preds, gt, iou_threshold=0.5)
+        self.assertTrue(det_rep["evaluated"])
+        self.assertAlmostEqual(det_rep["precision"], 0.75, places=4)
+        self.assertAlmostEqual(det_rep["recall"], 1.0, places=4)
+        self.assertGreater(det_rep["mAP"], 0.9)
+
+        # Tracking: track_id 1 switches from pred 10 to pred 99 on frame 1 -> 1 ID switch
+        tracks = {
+            "0": [
+                {"track_id": 10, "bbox": [10, 10, 50, 50], "class_name": "car"},
+                {"track_id": 20, "bbox": [100, 100, 150, 150], "class_name": "car"},
+            ],
+            "1": [
+                {"track_id": 99, "bbox": [12, 12, 52, 52], "class_name": "car"},
+            ],
+        }
+        trk_rep = evaluate_tracking(tracks, gt, iou_threshold=0.5)
+        self.assertTrue(trk_rep["evaluated"])
+        self.assertEqual(trk_rep["id_switches"], 1)
+
+        # CSV parser sanity check
+        gt_csv = "frame,x1,y1,x2,y2,class_name,track_id\n0,10,10,50,50,car,1\n"
+        parsed_csv = parse_ground_truth_csv(gt_csv)
+        self.assertEqual(len(parsed_csv["0"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
